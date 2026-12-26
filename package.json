@@ -1,7 +1,7 @@
 {
 	"name": "pi-roam-keep-awake",
 	"version": "0.1.0",
-	"description": "有会话在运行时阻止电脑自动睡眠，全部停下 10 分钟后放行。支持 Windows 和 macOS。",
+	"description": "有会话在运行时阻止电脑自动睡眠，额度用完的会话等重置后自动继续。支持 Windows 和 macOS。",
 	"keywords": [
 		"pi-roam",
 		"pi-roam-plugin",

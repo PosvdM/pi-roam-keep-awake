@@ -10,13 +10,13 @@ export const LINGER_MS = 10 * 60_000;
 /** 请求失效后，隔多久重新申请。 */
 export const RETRY_MS = 60_000;
 
-/** 有代理在工作时阻止系统睡眠，全部停下 `LINGER_MS` 后放行。 */
+/** 需要时阻止系统睡眠，不再需要 `LINGER_MS` 后放行。 */
 export class Keeper {
 	readonly #acquire: Acquire;
 	readonly #report: (error: Error) => void;
 	readonly #now: () => number;
 	#release: (() => void) | undefined;
-	#lastRunning = Number.NEGATIVE_INFINITY;
+	#lastNeeded = Number.NEGATIVE_INFINITY;
 	#retryAt = Number.NEGATIVE_INFINITY;
 
 	/** `now` 须是单调时钟，避免系统时间调整影响计时。 */
@@ -26,11 +26,11 @@ export class Keeper {
 		this.#now = now;
 	}
 
-	/** 按现在是否有代理在工作来申请或放行。状态没有变化时也要定期调用，否则到时间后不会放行。 */
-	update(running: boolean): void {
+	/** 按现在是否需要阻止睡眠来申请或放行。状态没有变化时也要定期调用，否则到时间后不会放行。 */
+	update(needed: boolean): void {
 		const now = this.#now();
-		if (running) this.#lastRunning = now;
-		if (now - this.#lastRunning >= LINGER_MS) this.release();
+		if (needed) this.#lastNeeded = now;
+		if (now - this.#lastNeeded >= LINGER_MS) this.release();
 		else if (!this.#release && now >= this.#retryAt) {
 			this.#release = this.#acquire((error) => {
 				this.#release = undefined;

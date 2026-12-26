@@ -1,21 +1,22 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { it } from "node:test";
+import { it, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BACKGROUND_CONTEXT as context, type SelectionRow, sessionOf, uuidv7 } from "@earendil-works/pi-roam/v1";
-import type { ModelId } from "@earendil-works/pi-roam/v1/providers";
-import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
-import { SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
-	callAnswer,
-	owner,
-	TEST_MODEL_PROVIDER,
-	testModelProvider,
-	testServer,
-} from "@earendil-works/pi-roam/v1/testing";
-import { busySessions } from "../running.ts";
-import { fixture, until } from "./fixture.ts";
+	type Ctx,
+	BACKGROUND_CONTEXT as context,
+	type PiRoamPrincipal,
+	type SelectionRow,
+	sessionOf,
+	until as untilValue,
+	uuidv7,
+} from "@earendil-works/pi-roam/v1";
+import { type ModelId, SessionModels } from "@earendil-works/pi-roam/v1/providers";
+import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
+import { type ControlAnswer, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { owner, testServer, within } from "@earendil-works/pi-roam/v1/testing";
+import { busySessions, failedSessions } from "../running.ts";
+import { dataDirectory, type Edits, swap, until } from "./fixture.ts";
+import { type Api, fakeProvider, type Refusal } from "./provider.ts";
 
 // 代替 power.ts：只记录持有的请求数，不影响运行测试的电脑，在不支持的系统上也能运行。
 const powerStandIn = `
@@ -28,63 +29,73 @@ export const acquirers = {
 `;
 const held = () => (globalThis as { keepAwakeHeld?: number }).keepAwakeHeld ?? 0;
 
-it("主对话失败但子代理仍在工作的会话也算在工作", () => {
-	const [failed, stopped, fresh] = [uuidv7(), uuidv7(), uuidv7()];
+/** 启动装有本插件的临时 Pi Roam，供应商按 `answer` 回答。 */
+async function startRoam(test: TestContext, answer: (api: Api) => Refusal | Promise<Refusal>, edits: Edits = {}) {
+	const providers = await fakeProvider(test, answer);
+	const dataDir = await dataDirectory(test, { "power.ts": () => powerStandIn, ...edits }, providers);
+	const t = await testServer({ dataDir, leaveOut: ["ssh"] }, context);
+	const by = await owner(t, context);
+	const author = { kind: "person", person: by.person, name: by.name } as const;
+	const asServer = <T>(call: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>) => t.host.root(call, context);
+	/** 新建一个使用 `api` 的会话。 */
+	const newSession = async (api: Api) => {
+		const session = await asServer(async (ctx) => {
+			const things = await ctx.get(Things, {});
+			const pi = await things.pi({}, ctx);
+			const models = await ctx.get(SessionModels, { workspace: pi, agents: "new" });
+			const named = ({ rows }: { rows: readonly { name: string }[] }) => rows.some(({ name }) => name === api);
+			const { rows } = await untilValue(models.listed, named, within(`供应商 ${api}`, ctx));
+			const { provider } = rows.find(({ name }) => name === api)!;
+			const model = { provider, model: "test" as ModelId, thinking: "off" as const };
+			const { workspace } = await makeWorkspace(
+				things,
+				SessionWorkspace,
+				{ workspace: pi, name: api, input: { model }, by: { kind: "person", person: by.person } },
+				ctx,
+			);
+			return sessionOf(workspace);
+		});
+		return {
+			send: (text: string) =>
+				asServer(async (ctx) => {
+					const control = await ctx.get(SessionControl, { session });
+					await control.send({ author, requestId: uuidv7(), text }, ctx);
+				}),
+			answer: (): Promise<ControlAnswer> =>
+				asServer(async (ctx) => (await ctx.get(SessionControl, { session })).answer({ entries: 20 }, ctx)),
+		};
+	};
+	return { t, newSession };
+}
+
+/** 会话停下并答过 “done”。 */
+const done = ({ state, answers }: ControlAnswer) => state === "idle" && answers.some(({ text }) => text === "done");
+
+it("区分有代理在工作的会话和主对话失败的会话", () => {
+	const [working, failed, both, fresh] = [uuidv7(), uuidv7(), uuidv7(), uuidv7()];
 	const rows = [
-		{ row: failed, attention: "failed", summary: { run: "failed", busy: 1 } },
-		{ row: stopped, attention: "failed", summary: { run: "failed", busy: 0 } },
-		{ row: fresh, attention: "none", summary: null },
-	];
-	assert.deepEqual(busySessions(rows as unknown as SelectionRow[]), [failed]);
+		{ row: both, touchedAt: 3, summary: { run: "failed", busy: 1 } },
+		{ row: working, touchedAt: 2, summary: { run: "busy", busy: 1 } },
+		{ row: failed, touchedAt: 1, summary: { run: "failed", busy: 0 } },
+		{ row: fresh, touchedAt: 0, summary: null },
+	] as unknown as SelectionRow[];
+	assert.deepEqual(busySessions(rows) as string[], [both, working]);
+	assert.deepEqual([...failedSessions(rows)] as unknown[], [
+		[both, 3],
+		[failed, 1],
+	]);
 });
 
 it("会话工作时申请，答完后继续保持，服务关闭时放行", async (test) => {
-	const plugin = await fixture(test);
-	await writeFile(join(plugin, "power.ts"), powerStandIn);
-	const t = await testServer({ plugins: [plugin, TEST_MODEL_PROVIDER], leaveOut: ["ssh"] }, context);
+	const { t, newSession } = await startRoam(test, () => sleep(3000, undefined));
 	try {
-		const by = await owner(t, context);
-		const pi = await t.host.root(async (ctx) => (await ctx.get(Things, {})).pi({}, ctx), context);
-		// 沙箱里的时钟在脚本运行期间不走，只能用循环次数让工具运行几秒。
-		const code = "for (let i = 0; i < 3e7; i++); return 'ok';";
-		const provider = await testModelProvider(
-			t,
-			{ workspace: pi, by, script: [callAnswer("codemode", { code }), "done"] },
-			context,
-		);
-		const session = await t.host.root(async (ctx) => {
-			const made = await makeWorkspace(
-				await ctx.get(Things, {}),
-				SessionWorkspace,
-				{
-					workspace: pi,
-					name: "防睡眠测试",
-					input: { model: { provider, model: "faux-1" as ModelId, thinking: "off" } },
-					by: { kind: "person", person: by.person },
-				},
-				ctx,
-			);
-			return sessionOf(made.workspace);
-		}, context);
+		const { send, answer } = await newSession("claude");
 		await sleep(2000);
 		assert.equal(held(), 0, "空闲的会话不申请");
-
-		await t.host.root(
-			async (ctx) =>
-				(await ctx.get(SessionControl, { session })).send(
-					{ author: { kind: "person", person: by.person, name: by.name }, requestId: uuidv7(), text: "开始" },
-					ctx,
-				),
-			context,
-		);
+		await send("开始");
 		await until("申请阻止睡眠", () => held() === 1);
-		await until("会话答完", async () => {
-			const answer = await t.host.root(
-				async (ctx) => (await ctx.get(SessionControl, { session })).answer({ entries: 5 }, ctx),
-				context,
-			);
-			return answer.state === "idle" && JSON.stringify(answer.answers).includes("done");
-		});
+		assert.equal((await answer()).state, "working");
+		await until("会话答完", async () => done(await answer()));
 		await sleep(2000);
 		assert.equal(held(), 1, "答完后继续保持");
 		assert.deepEqual(t.errors, []);
@@ -92,4 +103,48 @@ it("会话工作时申请，答完后继续保持，服务关闭时放行", asyn
 		await t.close(context);
 	}
 	assert.equal(held(), 0, "服务关闭时放行");
+});
+
+it("额度用完后保持到重置，再让会话继续", async (test) => {
+	const resets: Partial<Record<Api, number>> = {};
+	/** 从第一次请求起，Claude 20 秒、GPT 8 秒后重置。Roam 会对 Claude 的这种报错重试约 14 秒才算失败。 */
+	const answer = (api: Api): Refusal => {
+		resets[api] ??= Math.ceil(Date.now() / 1000) + (api === "claude" ? 20 : 8);
+		const reset = resets[api];
+		if (Date.now() >= reset * 1000) return undefined;
+		if (api === "gpt")
+			return { error: { error: { code: "insufficient_quota", resets_at: reset, type: "usage_limit_reached" } } };
+		const [, day, month, , clock] = new Date(reset * 1000).toUTCString().split(" ");
+		const message = `usage limit reached: every account that serves "test" is held by magpie — Claude (a) is at 100% of its "5h" window, until ${month} ${Number(day)} ${clock} UTC+0. magpie uses it again once that window renews`;
+		return { error: { type: "error", error: { type: "rate_limit_error", message } } };
+	};
+	const { t, newSession } = await startRoam(test, answer, {
+		"keeper.ts": swap("LINGER_MS = 10 * 60_000", "LINGER_MS = 3000"),
+		"quota.ts": swap("WAKE_DELAY_MS = 60_000", "WAKE_DELAY_MS = 1000"),
+		"server.ts": swap("CHECK_MS = 15_000", "CHECK_MS = 300"),
+	});
+	try {
+		const sessions = [await newSession("claude"), await newSession("gpt")];
+		for (const { send } of sessions) await send("开始");
+		await until("申请阻止睡眠", () => held() === 1);
+		const answers = () => Promise.all(sessions.map((session) => session.answer()));
+		await until(
+			"两个会话都继续并答完",
+			async () => {
+				assert.equal(held(), 1, "等额度重置时继续保持");
+				return (await answers()).every(done);
+			},
+			60,
+		);
+		const plugin = { kind: "plugin", plugin: "posvdm.keep-awake", name: "防睡眠" };
+		for (const { answers: given } of await answers())
+			assert.deepEqual(
+				given.map(({ author }) => author),
+				[plugin],
+			);
+		await until("全部停下后放行", () => held() === 0);
+		assert.deepEqual(t.errors, []);
+	} finally {
+		await t.close(context);
+	}
 });
