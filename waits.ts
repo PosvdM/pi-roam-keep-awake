@@ -33,8 +33,10 @@ type Stop = {
 	readonly waiting: boolean;
 	/** 下次读报错的时间。 */
 	readonly checkAt: number;
+	/** 第一次读到这条报错时的内容和时间。 */
+	readonly failure?: Failure;
 	/** 读取或唤醒连续出错的次数。 */
-	readonly errors: number;
+	readonly errors?: number;
 };
 
 /** 一个会话最近一次唤醒。 */
@@ -74,25 +76,28 @@ export class QuotaWaits {
 		const known = last?.messageAt === messageAt ? last : undefined;
 		if (known && this.#now() < known.checkAt) return;
 		const waited = known?.waiting ?? false;
-		const next = (waiting: boolean, checkAt: number, errors = 0) => {
-			this.#stops.set(session, { messageAt, waiting, checkAt, errors });
+		const next = (stop: Omit<Stop, "messageAt">) => {
+			this.#stops.set(session, { messageAt, ...stop });
 		};
 		try {
 			// 到时间后也要重读：失败后的自动压缩可能再次失败，给出更晚的重置时间。
-			const failure = await this.#actions.read(session, context);
+			const read = await this.#actions.read(session, context);
+			// 报错没变时沿用第一次读到的时间。失败后手动压缩会让读到的时间变新，旧报错里没写日期的时间会因此算成今天的。
+			const failure = read && read.detail === known?.failure?.detail ? known.failure : read;
 			const wakeAt = failure && this.#wakeTime(session, failure);
 			if (failure && wakeAt !== undefined) {
-				if (this.#now() < wakeAt) return next(true, wakeAt);
+				if (this.#now() < wakeAt) return next({ waiting: true, checkAt: wakeAt, failure });
 				// 没有等过就已到时间的，是插件启动前停下的旧会话，不唤醒。
 				if (waited) await this.#wake(session, failure, context);
 			}
-			next(false, this.#now() + REREAD_MS);
+			next({ waiting: false, checkAt: this.#now() + REREAD_MS, failure });
 		} catch (error) {
 			if (context.abortSignal?.aborted) return;
 			this.#actions.report(error);
 			const errors = (known?.errors ?? 0) + 1;
 			const retry = errors < MAX_ERRORS;
-			next(waited && retry, this.#now() + (retry ? RETRY_MS : REREAD_MS), errors);
+			const checkAt = this.#now() + (retry ? RETRY_MS : REREAD_MS);
+			next({ waiting: waited && retry, checkAt, failure: known?.failure, errors });
 		}
 	}
 

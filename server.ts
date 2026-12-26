@@ -1,4 +1,5 @@
 import {
+	awaitWithContext,
 	type Context,
 	type Ctx,
 	contribute,
@@ -9,7 +10,6 @@ import {
 	SelectionList,
 	type SelectionRow,
 	sleep,
-	until,
 	withAbortSignal,
 } from "@earendil-works/pi-roam/v1";
 import { ServerRuntime, serveSelections } from "@earendil-works/pi-roam/v1/server";
@@ -58,15 +58,17 @@ export default defineFacet((host) => {
 			report: (error) => reportError("读取限额报错或唤醒会话时出错", error),
 		});
 		let rows: readonly SelectionRow[] = [];
+		const listed = Promise.withResolvers<void>();
 		// 等待批准和进程崩溃的会话仍显示有代理在工作，但会话进程已经退出，所以还要核对进程是否连着。
 		const working = () => busySessions(rows).some((id) => runtime.value.currentWorker(id) !== undefined);
 		const update = () => keeper.value.update(waits.waiting || working());
 		self.on(sessions.list, async ({ value }) => {
 			rows = value.rows;
+			listed.resolve();
 			update();
 		});
 		self.onLive(async (ctx) => {
-			rows = (await until(sessions.list, () => true, ctx)).rows;
+			await awaitWithContext(listed.promise, ctx);
 			for (;;) {
 				await waits.check(failedSessions(rows), ctx);
 				update();

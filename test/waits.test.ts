@@ -36,7 +36,7 @@ function setUp() {
 		/** 会话收到消息后因额度用完失败，`reset` 毫秒后重置。 */
 		fail(reset: number) {
 			messageAt = now;
-			failure = { detail: `{"resets_at":${(now + reset) / 1000}}`, at: now };
+			failure = { detail: `{"resets_in_seconds":${reset / 1000}}`, at: now };
 		},
 		/** 会话收到消息后因断网失败。 */
 		failOffline() {
@@ -45,7 +45,11 @@ function setUp() {
 		},
 		/** 失败后没有新消息，报错变了。 */
 		failAgain(reset: number) {
-			failure = { detail: `{"resets_at":${(now + reset) / 1000}}`, at: now };
+			failure = { detail: `{"resets_in_seconds":${reset / 1000}}`, at: now };
+		},
+		/** 失败后手动压缩，报错没变，读到的失败时间变新。 */
+		compact() {
+			if (failure) failure = { ...failure, at: now };
 		},
 		/** 会话在正常运行或已停下。 */
 		recover() {
@@ -90,6 +94,16 @@ it("启动时已经过了重置时间的旧会话不唤醒", async () => {
 	fail(HOUR);
 	assert.equal(await after(HOUR + WAKE_DELAY_MS), false);
 	await after(HOUR);
+	assert.deepEqual(log, []);
+});
+
+it("旧会话被手动压缩后不唤醒", async () => {
+	const { log, fail, compact, after } = setUp();
+	fail(HOUR);
+	assert.equal(await after(2 * HOUR), false);
+	compact();
+	assert.equal(await after(REREAD_MS), false);
+	await after(2 * HOUR);
 	assert.deepEqual(log, []);
 });
 
