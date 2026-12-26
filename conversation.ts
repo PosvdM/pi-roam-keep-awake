@@ -15,9 +15,11 @@ export async function mainFailure(session: SessionId, ctx: Ctx<PiRoamPrincipal>)
 	return { detail: conversation.run.detail, at: conversation.lastActivityAt };
 }
 
-/** 告诉主对话额度已重置，让它继续。同一次失败重复发送时只算一次。 */
+/** 告诉主对话额度已重置，让它继续。已经在运行时不发送，同一次失败重复发送时只算一次。 */
 export async function resume(session: SessionId, failure: Failure, ctx: Ctx<PiRoamPrincipal>): Promise<void> {
 	const control = await ctx.get(SessionControl, { session });
+	// 失败的状态由会话进程异步上报，用户可能刚让会话继续。
+	if ((await control.answer({}, ctx)).state === "working") return;
 	await control.send(
 		{
 			text: "之前额度用完了，现在已重置，继续",

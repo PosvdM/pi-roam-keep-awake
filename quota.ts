@@ -18,23 +18,31 @@ export function wakeTime({ detail, at }: Failure): number | undefined {
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const CLOCK =
-	/(?:until|(?:out of its allowance|rate limited): not asked again before) (?:([A-Z][a-z]{2}) (\d{1,2}) )?(\d{2}):(\d{2})(?::(\d{2}))? UTC([+-])(\d{1,2})(?::(\d{2}))?/g;
+	/(?:until|(?:out of its allowance|rate limited): not asked again before) (?:(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{1,2}) )?(\d{2}):(\d{2})(?::(\d{2}))? UTC([+-])(\d{1,2})(?::(\d{2}))?/g;
 
-/** 报错里写的重置时间（毫秒）。 */
+/**
+ * 报错里写的重置时间（毫秒）。字段和文字中都有时取晚的：Magpie 设置了等待上限时，`resets_at` 会早于实际的重置时间。
+ */
 function resetTime(detail: string, at: number): number | undefined {
-	const number = (pattern: RegExp) => {
-		const digits = pattern.exec(detail)?.[1];
-		return digits === undefined ? undefined : Number(digits);
-	};
-	// OpenAI 和兼容接口的报错：{"resets_at":1798275904,"resets_in_seconds":5552,…}
-	const seconds = number(/"resets_at":\s*(\d{10})\b/);
-	if (seconds !== undefined) return seconds * 1000;
-	const wait = number(/"resets_in_seconds":\s*(\d+)/);
-	if (wait !== undefined) return at + wait * 1000;
+	const field = fieldTime(detail, at);
+	const text = textTime(detail, at);
+	return field === undefined || text === undefined ? (field ?? text) : Math.max(field, text);
+}
+
+/** OpenAI 和兼容接口的报错：{"resets_at":1798275904,"resets_in_seconds":5552,…} */
+function fieldTime(detail: string, at: number): number | undefined {
+	const seconds = /"resets_at":\s*(\d{10})\b/.exec(detail)?.[1];
+	if (seconds !== undefined) return Number(seconds) * 1000;
+	const wait = /"resets_in_seconds":\s*(\d+)/.exec(detail)?.[1];
+	return wait === undefined ? undefined : at + Number(wait) * 1000;
+}
+
+/** 写在文字中的时间。 */
+function textTime(detail: string, at: number): number | undefined {
 	// Roam 中登录的 ChatGPT：… Try again in ~42 min.
-	const minutes = number(/Try again in ~(\d+) min/);
-	if (minutes !== undefined) return at + minutes * 60_000;
-	// Magpie 网关在文字中为每个账号写一个时间，最早的账号恢复后就能继续：
+	const minutes = /Try again in ~(\d+) min/.exec(detail)?.[1];
+	if (minutes !== undefined) return at + Number(minutes) * 60_000;
+	// Magpie 网关为每个账号写一个时间，最早的账号恢复后就能继续：
 	// … until 09:05 UTC+0; … until Dec 28 11:00 UTC+5:30.
 	// … (out of its allowance: not asked again before 09:05 UTC+0)
 	const times = [...detail.matchAll(CLOCK)].map((match) => clockTime(match, at));

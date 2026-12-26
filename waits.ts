@@ -10,6 +10,12 @@ export const MAX_WAKES = 3;
 /** 读取报错或唤醒出错后，隔多久重试。 */
 export const RETRY_MS = 60_000;
 
+/** 连续出错这么多次就不再等，避免一直阻止睡眠。 */
+export const MAX_ERRORS = 3;
+
+/** 没有在等的会话隔多久重读一次报错。两次失败之间可能没有新消息，从 `messageAt` 看不出来。 */
+export const REREAD_MS = 5 * 60_000;
+
 /** `QuotaWaits` 对会话的操作。 */
 export type Actions = {
 	/** 读主对话这次失败的报错。主对话没有失败时没有。 */
@@ -27,6 +33,17 @@ type Stop = {
 	readonly waiting: boolean;
 	/** 下次读报错的时间。 */
 	readonly checkAt: number;
+	/** 读取或唤醒连续出错的次数。 */
+	readonly errors: number;
+};
+
+/** 一个会话最近一次唤醒。 */
+type Wake = {
+	/** 针对哪次失败，值为失败的时间。 */
+	readonly failedAt: number;
+	readonly at: number;
+	/** 连续第几次。 */
+	readonly times: number;
 };
 
 /** 等额度用完的会话到重置时间，再让它们继续。 */
@@ -34,7 +51,7 @@ export class QuotaWaits {
 	readonly #actions: Actions;
 	readonly #now: () => number;
 	readonly #stops = new Map<SessionId, Stop>();
-	readonly #wakes = new Map<SessionId, { readonly at: number; readonly times: number }>();
+	readonly #wakes = new Map<SessionId, Wake>();
 
 	constructor(actions: Actions, now = Date.now) {
 		this.#actions = actions;
@@ -57,23 +74,25 @@ export class QuotaWaits {
 		const known = last?.messageAt === messageAt ? last : undefined;
 		if (known && this.#now() < known.checkAt) return;
 		const waited = known?.waiting ?? false;
-		const next = (waiting: boolean, checkAt: number) => this.#stops.set(session, { messageAt, waiting, checkAt });
+		const next = (waiting: boolean, checkAt: number, errors = 0) => {
+			this.#stops.set(session, { messageAt, waiting, checkAt, errors });
+		};
 		try {
 			// 到时间后也要重读：失败后的自动压缩可能再次失败，给出更晚的重置时间。
 			const failure = await this.#actions.read(session, context);
 			const wakeAt = failure && this.#wakeTime(session, failure);
-			const now = this.#now();
-			if (failure === undefined || wakeAt === undefined) next(false, Number.POSITIVE_INFINITY);
-			else if (now < wakeAt) next(true, wakeAt);
-			else {
+			if (failure && wakeAt !== undefined) {
+				if (this.#now() < wakeAt) return next(true, wakeAt);
 				// 没有等过就已到时间的，是插件启动前停下的旧会话，不唤醒。
 				if (waited) await this.#wake(session, failure, context);
-				next(false, Number.POSITIVE_INFINITY);
 			}
+			next(false, this.#now() + REREAD_MS);
 		} catch (error) {
 			if (context.abortSignal?.aborted) return;
 			this.#actions.report(error);
-			next(waited, this.#now() + RETRY_MS);
+			const errors = (known?.errors ?? 0) + 1;
+			const retry = errors < MAX_ERRORS;
+			next(waited && retry, this.#now() + (retry ? RETRY_MS : REREAD_MS), errors);
 		}
 	}
 
@@ -84,11 +103,14 @@ export class QuotaWaits {
 	/** 到这次失败为止，连续唤醒了几次都没有恢复。 */
 	#relapses(session: SessionId, failure: Failure): number {
 		const last = this.#wakes.get(session);
-		return last && failure.at - last.at < RELAPSE_MS ? last.times : 0;
+		if (last === undefined || failure.at - last.at >= RELAPSE_MS) return 0;
+		// 同一次失败再次发送是出错后的重试，不多算一次。
+		return last.failedAt === failure.at ? last.times - 1 : last.times;
 	}
 
 	async #wake(session: SessionId, failure: Failure, context: Context): Promise<void> {
-		this.#wakes.set(session, { at: this.#now(), times: this.#relapses(session, failure) + 1 });
+		const times = this.#relapses(session, failure) + 1;
+		this.#wakes.set(session, { failedAt: failure.at, at: this.#now(), times });
 		await this.#actions.wake(session, failure, context);
 	}
 }

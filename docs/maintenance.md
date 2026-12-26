@@ -14,15 +14,19 @@
 
 全部停下后继续保持 10 分钟（`LINGER_MS`）。Windows 11 和 macOS 放行后不会重新计算无人操作的时间，如果这时已经超过系统的睡眠设置，电脑会立即睡眠。
 
+插件停用和 Roam 关闭时立即放行。重新加载插件时，Chord 先关闭旧实例，再启动新实例，所以旧实例推迟 30 秒放行（`HANDOVER_MS`），等新实例重新申请，避免电脑在空档中睡眠。
+
 ## 等待额度重置
 
-每 15 秒检查一次主对话失败的会话：
+启动后收到会话列表时，先检查一次主对话失败的会话，以后每 15 秒检查一次：
 
 1. `conversation.ts` 的 `mainFailure` 以服务端身份读取主对话的报错和失败时间。报错不在会话摘要中，要从会话的 `AgentKind` 读取。
 2. `quota.ts` 的 `wakeTime` 从报错中取出重置时间，算出唤醒时间。
-3. `waits.ts` 的 `QuotaWaits` 等到唤醒时间，重新读一次报错。如果仍是额度用完并且没有更晚的重置时间，就调用 `resume` 发送消息。
+3. `waits.ts` 的 `QuotaWaits` 等到唤醒时间，重新读一次报错。如果仍是额度用完并且没有更晚的重置时间，就调用 `resume` 发送消息。失败的状态由会话进程异步上报，用户可能刚让会话继续，所以 `resume` 发送前再确认一次会话没有在运行。
 
-每个会话的报错只读一次，直到会话有新消息或到了唤醒时间。`resume` 用失败时间作为 `requestId`，发送超时后重试不会重复发出消息。
+会话有新消息或到了唤醒时间时重读报错。没有在等的会话还会每 5 分钟重读一次，因为两次失败之间可能没有新消息。
+
+读取或发送出错时每分钟重试，连续出错 3 次后不再等，避免一直阻止睡眠。`resume` 用失败时间作为 `requestId`，发送超时后重试不会重复发出消息。
 
 等待状态只在内存中。重新加载插件或重启 Roam 后，从失败的会话重新算出。第一次看到时已经过了唤醒时间的会话不唤醒，否则安装插件或启动 Roam 时会唤醒很久以前停下的会话。
 
@@ -32,7 +36,9 @@
 | --- | --- | --- |
 | 返回 `usage_limit_reached` 的接口，包括 Magpie 的 Responses 接口 | `"resets_at":1798275904`、`"resets_in_seconds":5552` | 优先用 `resets_at` |
 | Magpie 的其他接口 | `until 09:05 UTC+0`、`until Dec 28 11:00:30 UTC+5:30`、`out of its allowance: not asked again before 09:05 UTC+0` | 每个账号写一个时间，取最早的。当天的不写日期，10 分钟以内的带秒。格式见 Magpie 的 `heldClockIn`（`internal/gateway/routing.go`） |
-| 在 Roam 中登录的 ChatGPT | `Try again in ~42 min.` | 格式见 `@earendil-works/pi-ai` 的 `openai-codex-responses` |
+| 在 Roam 中登录的 ChatGPT | `Try again in ~42 min.` | 格式见 `@earendil-works/pi-ai` 的 `openai-codex-responses`。只有 SSE 连接的报错写了时间。Roam 默认先用 WebSocket，这时报错里没有时间，会话不会自动继续 |
+
+同一条报错的字段和文字中都有时间时，取晚的。Magpie 设置了 Retry-After 上限（`RetryAfterCap`）时，`resets_at` 按截短后的时间计算，文字中的时间仍然准确。
 
 相对时间和没写日期的时间从失败时间算起。失败时间取主对话的 `lastActivityAt`，即最后一条记录的时间。
 
@@ -40,7 +46,7 @@
 
 ## 系统接口
 
-`power.ts` 为每个系统启动一个子进程，由它持有防睡眠请求。结束子进程就是放行，插件停用、重新加载或 Roam 关闭时都会放行。子进程自行退出时报告错误，1 分钟后重新申请。
+`power.ts` 为每个系统启动一个子进程，由它持有防睡眠请求。结束子进程就是放行。子进程自行退出时报告错误，1 分钟后重新申请。
 
 - **Windows**：用 PowerShell 调用 `PowerCreateRequest` 和 `PowerSetRequest`，同时申请 `PowerRequestSystemRequired`（用于 S3 睡眠）和 `PowerRequestExecutionRequired`（用于现代待机）。Node.js 的 `node:ffi` 仍是实验功能，因此没有在 Roam 进程内直接调用。启动时要去掉环境变量 `PSModulePath`，否则从 PowerShell 7 启动 Roam 时，Windows PowerShell 5.1 会加载错误的模块。Roam 异常退出时标准输入关闭，脚本随之结束。
 - **macOS**：运行 `caffeinate -i -w <Roam 进程号>`，Roam 异常退出时随之结束。

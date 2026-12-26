@@ -3,7 +3,7 @@
 有会话在运行时阻止电脑自动睡眠的 [Pi Roam](https://www.npmjs.com/package/@earendil-works/pi-roam) 插件，支持 Windows 和 macOS。插件名为 `posvdm.keep-awake`。
 
 - 任意会话的主代理或子代理在工作时，电脑不会因为无人操作而睡眠，屏幕仍按系统设置关闭和锁定。
-- 会话因模型额度用完而停下时，插件继续阻止睡眠，等额度重置后让会话接着运行。
+- 会话因模型额度用完而停下，并且报错写明了重置时间时，插件继续阻止睡眠，等额度重置后[让会话接着运行](#额度用完后自动继续)。
 - 全部停下 10 分钟后，插件不再阻止睡眠。如果这时无人操作的时间已经超过系统的睡眠设置，电脑会立即睡眠。
 
 ## 安装
@@ -24,7 +24,7 @@ if (Test-Path $folder) { throw "目录已存在，请先移出备份：$folder" 
 $pkg = Invoke-RestMethod 'https://registry.npmjs.org/pi-roam-keep-awake/latest'
 $archive = Join-Path $env:TEMP "pi-roam-keep-awake-$([guid]::NewGuid()).tgz"
 try {
-  Invoke-WebRequest $pkg.dist.tarball -OutFile $archive -ErrorAction Stop
+  Invoke-WebRequest $pkg.dist.tarball -OutFile $archive -UseBasicParsing -ErrorAction Stop
   New-Item -Type Directory -Path $folder -ErrorAction Stop | Out-Null
   & "$env:SystemRoot/System32/tar.exe" -xzf $archive -C $folder --strip-components=1
   if ($LASTEXITCODE) { throw '解压失败' }
@@ -54,7 +54,7 @@ try {
 
 主对话因额度用完而失败，并且报错中的重置时间在 6 小时以内时，插件在重置 1 分钟后向会话发送“之前额度用完了，现在已重置，继续”。会话会在无人操作时继续运行，并继续消耗额度。
 
-- 能识别的重置时间有三种：报错正文中的 `resets_at` 或 `resets_in_seconds`、[Magpie](https://github.com/yetone/magpie) 网关写在文字中的时间，以及在 Roam 中登录 ChatGPT 后的限额提示。其他报错按普通的停下处理。
+- 能识别的重置时间有两种：报错正文中的 `resets_at` 或 `resets_in_seconds`，以及 [Magpie](https://github.com/yetone/magpie) 网关写在文字中的时间。其他报错按普通的停下处理。例如在 Roam 中直接登录 ChatGPT 时，报错里通常没有重置时间。
 - 等待期间自己让会话继续，或归档会话后，插件不再发送。
 - 会话继续后再次用完额度时，按新的重置时间再等。如果连续 3 次都是继续后 5 分钟内又用完，就不再等。
 - 额度重置时 Roam 没有运行的，之后启动 Roam 也不会补发。

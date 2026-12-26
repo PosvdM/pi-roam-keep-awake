@@ -3,7 +3,7 @@ import { it } from "node:test";
 import { BACKGROUND_CONTEXT as context, type SessionId } from "@earendil-works/pi-roam/v1";
 import type { Failure } from "../quota.ts";
 import { WAKE_DELAY_MS } from "../quota.ts";
-import { MAX_WAKES, QuotaWaits, RELAPSE_MS, RETRY_MS } from "../waits.ts";
+import { MAX_ERRORS, MAX_WAKES, QuotaWaits, RELAPSE_MS, REREAD_MS, RETRY_MS } from "../waits.ts";
 
 const session = "session" as SessionId;
 const START = Date.parse("2026-12-26T07:00:00Z");
@@ -15,12 +15,15 @@ function setUp() {
 	let now = START;
 	let failure: Failure | undefined;
 	let messageAt = 0;
-	let broken = false;
+	let broken: "读取" | "发送" | undefined;
 	const waits = new QuotaWaits(
 		{
-			read: async () => failure,
+			read: async () => {
+				if (broken === "读取") throw new Error("读取失败");
+				return failure;
+			},
 			wake: async () => {
-				if (broken) throw new Error("发送失败");
+				if (broken === "发送") throw new Error("发送失败");
 				log.push("唤醒");
 			},
 			report: (error) => log.push((error as Error).message),
@@ -35,6 +38,11 @@ function setUp() {
 			messageAt = now;
 			failure = { detail: `{"resets_at":${(now + reset) / 1000}}`, at: now };
 		},
+		/** 会话收到消息后因断网失败。 */
+		failOffline() {
+			messageAt = now;
+			failure = { detail: "fetch failed", at: now };
+		},
 		/** 失败后没有新消息，报错变了。 */
 		failAgain(reset: number) {
 			failure = { detail: `{"resets_at":${(now + reset) / 1000}}`, at: now };
@@ -43,8 +51,9 @@ function setUp() {
 		recover() {
 			failure = undefined;
 		},
-		breakSend(value: boolean) {
-			broken = value;
+		/** 让读取或发送一直失败，不写时恢复正常。 */
+		breakDown(what?: "读取" | "发送") {
+			broken = what;
 		},
 		/** 过 `ms` 毫秒后检查一次，返回是否还在等。 */
 		async after(ms: number) {
@@ -104,6 +113,16 @@ it("到时间时报错换成了更晚的重置时间，继续等", async () => {
 	assert.deepEqual(log, ["唤醒"]);
 });
 
+it("没有新消息但又因额度用完而失败时，几分钟内开始等", async () => {
+	const { log, failOffline, failAgain, after } = setUp();
+	failOffline();
+	assert.equal(await after(0), false);
+	failAgain(HOUR);
+	assert.equal(await after(REREAD_MS), true);
+	await after(HOUR);
+	assert.deepEqual(log, ["唤醒"]);
+});
+
 it("连续 3 次唤醒后很快又失败时不再等", async () => {
 	const { log, fail, after } = setUp();
 	fail(HOUR);
@@ -130,24 +149,32 @@ it("唤醒后运行过一段时间再用完额度时，重新计次数", async (
 	}
 });
 
-it("唤醒出错时每分钟重试，最多 3 次", async () => {
-	const { log, fail, breakSend, after } = setUp();
+it("唤醒出错时每分钟重试，重试不计入连续次数", async () => {
+	const { log, fail, breakDown, after } = setUp();
 	fail(HOUR);
 	await after(0);
-	breakSend(true);
+	breakDown("发送");
 	assert.equal(await after(HOUR + WAKE_DELAY_MS), true);
 	assert.equal(await after(RETRY_MS - 1), true);
 	assert.deepEqual(log, ["发送失败"]);
-	breakSend(false);
-	assert.equal(await after(1), false);
-	assert.deepEqual(log, ["发送失败", "唤醒"]);
-
-	const failing = setUp();
-	failing.fail(HOUR);
-	await failing.after(0);
-	failing.breakSend(true);
-	await failing.after(HOUR + WAKE_DELAY_MS);
-	for (let i = 0; i < 5; i++) await failing.after(RETRY_MS);
-	assert.deepEqual(failing.log, ["发送失败", "发送失败", "发送失败"]);
-	assert.equal(failing.waits.waiting, false);
+	assert.equal(await after(1), true);
+	breakDown();
+	assert.equal(await after(RETRY_MS), false);
+	assert.deepEqual(log, ["发送失败", "发送失败", "唤醒"]);
+	fail(HOUR);
+	assert.equal(await after(1000), true);
 });
+
+for (const what of ["读取", "发送"] as const)
+	it(`${what}连续出错 3 次后不再等`, async () => {
+		const { log, fail, breakDown, after } = setUp();
+		fail(HOUR);
+		await after(0);
+		breakDown(what);
+		const waiting = [await after(HOUR + WAKE_DELAY_MS)];
+		while (waiting.length < MAX_ERRORS) waiting.push(await after(RETRY_MS));
+		assert.deepEqual(waiting, [true, true, false]);
+		breakDown();
+		await after(2 * HOUR);
+		assert.deepEqual(log, Array(MAX_ERRORS).fill(`${what}失败`));
+	});

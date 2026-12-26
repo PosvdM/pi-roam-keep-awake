@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { appendFile } from "node:fs/promises";
+import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
@@ -6,6 +8,7 @@ import {
 	BACKGROUND_CONTEXT as context,
 	type PiRoamPrincipal,
 	type SelectionRow,
+	type SessionId,
 	sessionOf,
 	until as untilValue,
 	uuidv7,
@@ -14,20 +17,25 @@ import { type ModelId, SessionModels } from "@earendil-works/pi-roam/v1/provider
 import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
 import { type ControlAnswer, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { owner, testServer, within } from "@earendil-works/pi-roam/v1/testing";
+import { resume } from "../conversation.ts";
 import { busySessions, failedSessions } from "../running.ts";
 import { dataDirectory, type Edits, swap, until } from "./fixture.ts";
 import { type Api, fakeProvider, type Refusal } from "./provider.ts";
 
 // 代替 power.ts：只记录持有的请求数，不影响运行测试的电脑，在不支持的系统上也能运行。
 const powerStandIn = `
+const change = (by) => globalThis.keepAwakeCounts.push(globalThis.keepAwakeCounts.at(-1) + by);
 export const acquirers = {
 	[process.platform]: () => {
-		globalThis.keepAwakeHeld = (globalThis.keepAwakeHeld ?? 0) + 1;
-		return () => { globalThis.keepAwakeHeld--; };
+		change(1);
+		return () => change(-1);
 	},
 };
 `;
-const held = () => (globalThis as { keepAwakeHeld?: number }).keepAwakeHeld ?? 0;
+/** 持有的请求数，每次变化时追加。 */
+const counts = [0];
+Object.assign(globalThis, { keepAwakeCounts: counts });
+const held = () => counts.at(-1);
 
 /** 启动装有本插件的临时 Pi Roam，供应商按 `answer` 回答。 */
 async function startRoam(test: TestContext, answer: (api: Api) => Refusal | Promise<Refusal>, edits: Edits = {}) {
@@ -86,6 +94,20 @@ it("区分有代理在工作的会话和主对话失败的会话", () => {
 	]);
 });
 
+it("会话已经在运行时不发送", async () => {
+	const session = "session" as SessionId;
+	for (const state of ["working", "idle"]) {
+		const sent: string[] = [];
+		const control = {
+			answer: async () => ({ state, answers: [] }),
+			send: async ({ text }: { text: string }) => sent.push(text),
+		};
+		const ctx = { get: async () => control } as unknown as Ctx<PiRoamPrincipal>;
+		await resume(session, { detail: "", at: 0 }, ctx);
+		assert.equal(sent.length, state === "working" ? 0 : 1);
+	}
+});
+
 it("会话工作时申请，答完后继续保持，服务关闭时放行", async (test) => {
 	const { t, newSession } = await startRoam(test, () => sleep(3000, undefined));
 	try {
@@ -98,6 +120,33 @@ it("会话工作时申请，答完后继续保持，服务关闭时放行", asyn
 		await until("会话答完", async () => done(await answer()));
 		await sleep(2000);
 		assert.equal(held(), 1, "答完后继续保持");
+		assert.deepEqual(t.errors, []);
+	} finally {
+		await t.close(context);
+	}
+	assert.equal(held(), 0, "服务关闭时放行");
+});
+
+it("重新加载插件时，新实例申请后旧实例才放行", async (test) => {
+	const resetsAt = Math.ceil(Date.now() / 1000) + 3600;
+	const { t, newSession } = await startRoam(
+		test,
+		() => ({ error: { error: { code: "insufficient_quota", resets_at: resetsAt, type: "usage_limit_reached" } } }),
+		{ "server.ts": swap("HANDOVER_MS = 30_000", "HANDOVER_MS = 5000") },
+	);
+	try {
+		// 没有会话在运行，只有一个在等额度重置。新实例要先读到它的报错才会申请。
+		const { send, answer } = await newSession("gpt");
+		await send("开始");
+		await until("申请阻止睡眠", () => held() === 1);
+		await until("会话停下", async () => (await answer()).state === "idle");
+		const start = counts.length - 1;
+		// 只加注释时编译结果不变，插件不会重新加载。
+		await appendFile(join(t.userRoot, "pi-roam-keep-awake", "server.ts"), "globalThis.keepAwakeEdited = true;\n");
+		await untilValue(t.plugins, ({ dirty }) => dirty.length > 0, within("发现插件有改动", context));
+		await t.apply(context);
+		await until("旧实例放行", () => counts.length >= start + 3);
+		assert.deepEqual(counts.slice(start), [1, 2, 1]);
 		assert.deepEqual(t.errors, []);
 	} finally {
 		await t.close(context);

@@ -39,6 +39,7 @@ export function powershell(script: string) {
 	return [command, ["-NoProfile", "-NonInteractive", "-Command", script], env] as const;
 }
 
+// ReasonContext 末尾两个字段不用，只为与 Windows 的 REASON_CONTEXT 一样大。
 // 请求类型 1 是 PowerRequestSystemRequired，用于 S3 睡眠；3 是 PowerRequestExecutionRequired，让程序在现代待机的
 // 电脑上继续运行。请求属于这个进程，进程结束时由系统撤销。Roam 异常退出时标准输入关闭，脚本随之结束。
 const windowsScript = `
@@ -46,7 +47,7 @@ $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 Add-Type -Namespace KeepAwake -Name Power -MemberDefinition @'
 [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-public struct ReasonContext { public uint Version; public uint Flags; public string Reason; }
+public struct ReasonContext { public uint Version; public uint Flags; public string Reason; public IntPtr Unused1; public IntPtr Unused2; }
 [DllImport("kernel32.dll", SetLastError = true)]
 public static extern IntPtr PowerCreateRequest(ref ReasonContext context);
 [DllImport("kernel32.dll", SetLastError = true)]

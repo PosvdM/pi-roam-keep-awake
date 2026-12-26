@@ -9,6 +9,7 @@ import {
 	SelectionList,
 	type SelectionRow,
 	sleep,
+	until,
 	withAbortSignal,
 } from "@earendil-works/pi-roam/v1";
 import { ServerRuntime, serveSelections } from "@earendil-works/pi-roam/v1/server";
@@ -21,6 +22,9 @@ import { QuotaWaits } from "./waits.ts";
 
 /** 会话进程退出、保持时间到期和额度重置都没有通知，需要定时检查。 */
 const CHECK_MS = 15_000;
+
+/** 重新加载插件时，旧实例推迟多久放行，等新实例重新申请。中间出现空档时，电脑可能立即睡眠。 */
+const HANDOVER_MS = 30_000;
 
 /** 读取或唤醒一个会话最多等多久，避免一个会话没有响应时拖住其他会话。 */
 const CALL_MS = 30_000;
@@ -38,7 +42,10 @@ export default defineFacet((host) => {
 		});
 		const keeper = self.open(
 			async () => new Keeper(acquire, (error) => reportError("防睡眠请求失效，1 分钟后重试", error)),
-			(keeper) => keeper.release(),
+			(keeper, { kind }) => {
+				if (kind === "reload") setTimeout(() => keeper.release(), HANDOVER_MS);
+				else keeper.release();
+			},
 		);
 		/** 以服务端身份运行 `call`。 */
 		const asServer = <T>(call: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>, context: Context) => {
@@ -59,10 +66,11 @@ export default defineFacet((host) => {
 			update();
 		});
 		self.onLive(async (ctx) => {
+			rows = (await until(sessions.list, () => true, ctx)).rows;
 			for (;;) {
-				await sleep(CHECK_MS, ctx);
 				await waits.check(failedSessions(rows), ctx);
 				update();
+				await sleep(CHECK_MS, ctx);
 			}
 		});
 	});

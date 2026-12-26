@@ -51,6 +51,13 @@ it("请求期间跨过零点或新年时，时间算到第二天或第二年", (
 	);
 });
 
+it("字段和文字中的时间不同时取晚的", () => {
+	const at = "2026-12-26T07:00:00Z";
+	const seconds = Date.parse(at) / 1000 + 900;
+	const detail = `429: {"message":"${magpie("A (a) is at 100%, until 11:00 UTC+0")}","resets_at":${seconds},"resets_in_seconds":900}`;
+	assert.equal(resetOf(detail, at), "2026-12-26T11:00:00.000Z");
+});
+
 it("多个账号时按最早恢复的算", () => {
 	const detail = magpie("A (a) is at 100%, until Dec 29 03:00 UTC+0; B (b) is at 100%, until 17:05 UTC+0");
 	assert.equal(resetOf(detail, "2026-12-26T15:30:00Z"), "2026-12-26T17:05:00.000Z");
