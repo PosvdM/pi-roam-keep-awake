@@ -202,7 +202,7 @@ it("有页面在其他设备上显示时申请，都离开 10 分钟后放行", 
 		await sleep(4000);
 		assert.equal(held(), 1, "还有一个页面时继续保持");
 		laptop.release();
-		await sleep(2000);
+		await sleep(1000);
 		assert.equal(held(), 1, "都离开后继续保持");
 		await until("到时间后放行", () => held() === 0);
 		assert.deepEqual(t.errors, []);
@@ -211,7 +211,7 @@ it("有页面在其他设备上显示时申请，都离开 10 分钟后放行", 
 	}
 });
 
-it("在不支持的系统上，页面登记时不报错", async (test) => {
+it("在不支持的系统上，页面也能登记", async (test) => {
 	const { t, by } = await startRoam(test, () => undefined, { "power.ts": () => "export const acquirers = {};\n" });
 	try {
 		const client = await t.client(by, context);

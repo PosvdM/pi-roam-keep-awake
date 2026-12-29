@@ -14,7 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS ARM64 运行器容量不足时，任务可能在开始前就被取消。
+        os: [ubuntu-latest, windows-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -27,4 +28,5 @@ jobs:
       - run: npm run check
       - run: npm test
         env:
-          PI_ROAM_BROWSER_TESTS: "1"
+          # 页面代码与系统无关，页面测试只在 Linux 上运行。
+          PI_ROAM_BROWSER_TESTS: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}

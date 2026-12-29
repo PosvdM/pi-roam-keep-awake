@@ -34,7 +34,7 @@ const HANDOVER_MS = 30_000;
 const CALL_MS = 30_000;
 
 export default defineFacet((host) => {
-	// 不支持的系统上也要提供，否则页面会因为等不到它而报错。
+	// 不支持的系统上也要提供，否则页面会一直等待。
 	host.serve(RemotePage, () => ({}), {
 		admit: (_params, principal) => constant(principal.kind === "person" ? allow({}) : deny("只供页面使用")),
 	});
