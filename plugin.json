@@ -1,9 +1,9 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "posvdm.keep-awake",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"title": "防睡眠",
-	"description": "有会话在运行时阻止电脑自动睡眠，额度用完的会话等重置后自动继续。支持 Windows 和 macOS。",
+	"description": "有会话在运行，或在其他设备上查看页面时，阻止电脑自动睡眠。额度用完的会话等重置后自动继续。支持 Windows 和 macOS。",
 	"icon": "bolt",
 	"requires": ["pi.sessions"]
 }

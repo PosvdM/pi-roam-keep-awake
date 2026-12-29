@@ -18,20 +18,11 @@ import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
 import { type ControlAnswer, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { owner, testServer, within } from "@earendil-works/pi-roam/v1/testing";
 import { resume } from "../conversation.ts";
+import { RemotePage } from "../remote-page.ts";
 import { busySessions, failedSessions } from "../running.ts";
-import { dataDirectory, type Edits, swap, until } from "./fixture.ts";
+import { dataDirectory, type Edits, powerStandIn, swap, until } from "./fixture.ts";
 import { type Api, fakeProvider, type Refusal } from "./provider.ts";
 
-// 代替 power.ts：只记录持有的请求数，不影响运行测试的电脑，在不支持的系统上也能运行。
-const powerStandIn = `
-const change = (by) => globalThis.keepAwakeCounts.push(globalThis.keepAwakeCounts.at(-1) + by);
-export const acquirers = {
-	[process.platform]: () => {
-		change(1);
-		return () => change(-1);
-	},
-};
-`;
 /** 持有的请求数，每次变化时追加。 */
 const counts = [0];
 Object.assign(globalThis, { keepAwakeCounts: counts });
@@ -73,7 +64,7 @@ async function startRoam(test: TestContext, answer: (api: Api) => Refusal | Prom
 				asServer(async (ctx) => (await ctx.get(SessionControl, { session })).answer({ entries: 20 }, ctx)),
 		};
 	};
-	return { t, newSession };
+	return { t, by, newSession };
 }
 
 /** 会话停下并答过 “done”。 */
@@ -192,6 +183,39 @@ it("额度用完后保持到重置，再让会话继续", async (test) => {
 				[plugin],
 			);
 		await until("全部停下后放行", () => held() === 0);
+		assert.deepEqual(t.errors, []);
+	} finally {
+		await t.close(context);
+	}
+});
+
+it("有页面在其他设备上显示时申请，都离开 10 分钟后放行", async (test) => {
+	const { t, by } = await startRoam(test, () => undefined, {
+		"keeper.ts": swap("LINGER_MS = 10 * 60_000", "LINGER_MS = 3000"),
+		"server.ts": swap("CHECK_MS = 15_000", "CHECK_MS = 300"),
+	});
+	try {
+		const open = async () => (await t.client(by, context)).hold(RemotePage, {}, context);
+		const [tablet, laptop] = [await open(), await open()];
+		await until("申请阻止睡眠", () => held() === 1);
+		tablet.release();
+		await sleep(4000);
+		assert.equal(held(), 1, "还有一个页面时继续保持");
+		laptop.release();
+		await sleep(2000);
+		assert.equal(held(), 1, "都离开后继续保持");
+		await until("到时间后放行", () => held() === 0);
+		assert.deepEqual(t.errors, []);
+	} finally {
+		await t.close(context);
+	}
+});
+
+it("在不支持的系统上，页面登记时不报错", async (test) => {
+	const { t, by } = await startRoam(test, () => undefined, { "power.ts": () => "export const acquirers = {};\n" });
+	try {
+		const client = await t.client(by, context);
+		await client.get(RemotePage, {}, context, { readyTimeout: 5000 });
 		assert.deepEqual(t.errors, []);
 	} finally {
 		await t.close(context);

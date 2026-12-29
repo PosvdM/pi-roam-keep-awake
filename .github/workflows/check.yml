@@ -26,3 +26,5 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm test
+        env:
+          PI_ROAM_BROWSER_TESTS: "1"
