@@ -1,9 +1,12 @@
 import {
+	allow,
 	awaitWithContext,
 	type Context,
 	type Ctx,
+	constant,
 	contribute,
 	defineFacet,
+	deny,
 	PI_WORKSPACE,
 	type PiRoamPrincipal,
 	reportError,
@@ -17,6 +20,7 @@ import { mainFailure, resume } from "./conversation.ts";
 import { Keeper } from "./keeper.ts";
 import { keepAwakePlugin } from "./plugin.ts";
 import { acquirers } from "./power.ts";
+import { RemotePage } from "./remote-page.ts";
 import { ActiveSessions, busySessions, failedSessions } from "./running.ts";
 import { QuotaWaits } from "./waits.ts";
 
@@ -30,6 +34,10 @@ const HANDOVER_MS = 30_000;
 const CALL_MS = 30_000;
 
 export default defineFacet((host) => {
+	// 不支持的系统上也要提供，否则页面会一直等待。
+	host.serve(RemotePage, () => ({}), {
+		admit: (_params, principal) => constant(principal.kind === "person" ? allow({}) : deny("只供页面使用")),
+	});
 	const acquire = acquirers[process.platform];
 	if (!acquire) return;
 	serveSelections(host, [ActiveSessions]);
@@ -61,7 +69,9 @@ export default defineFacet((host) => {
 		const listed = Promise.withResolvers<void>();
 		// 等待批准和进程崩溃的会话仍显示有代理在工作，但会话进程已经退出，所以还要核对进程是否连着。
 		const working = () => busySessions(rows).some((id) => runtime.value.currentWorker(id) !== undefined);
-		const update = () => keeper.value.update(waits.waiting || working());
+		const pages = host.references(RemotePage);
+		const update = () => keeper.value.update(pages.value.length > 0 || waits.waiting || working());
+		self.on(pages, update);
 		self.on(sessions.list, async ({ value }) => {
 			rows = value.rows;
 			listed.resolve();

@@ -8,11 +8,20 @@
 
 列表每页 50 行，先按 `busy`、再按最后一条消息的时间从大到小排序，只看第一页。
 
+## 判断是否有远程页面
+
+`web.ts` 让每个页面在显示期间持有 `remote-page.ts` 中的 `RemotePage`，`server.ts` 用 `host.references` 查看有没有页面持有它。页面关闭、切到后台或断开连接时，Chord 会撤销引用，不需要页面发送心跳。
+
+- 地址是 `localhost`、`127.0.0.1` 或 `::1` 的页面不持有。本机的窗口可能一直开着，算进来电脑就不会睡眠。
+- 页面通过 `useHeld` 持有引用。断线期间引用仍在，重新连上后服务端立即知道，不用等页面重新登记。Mac 短暂唤醒往往只有十几秒，修改时要保留这一点。
+- 所有登录的用户都可以持有 `RemotePage`，包括受邀加入的人，代理不可以。不支持的系统上也要提供它，否则页面会一直等待。
+- 在 Radius 的网页中切换到另一台 Pi 时，旧页面会被卸载，引用随之撤销。如果 Radius 改为只隐藏旧页面，它的 `visibilityState` 仍是 `visible`，电脑会一直不睡眠。
+
 ## 保持和放行
 
-`keeper.ts` 的 `Keeper` 决定何时申请和放行，不涉及具体系统，时钟由外部传入，便于测试。有代理在工作，或有会话在等额度重置时保持。会话列表变化时更新一次，另外每 15 秒更新一次，因为会话进程退出和保持时间到期都没有通知。
+`keeper.ts` 的 `Keeper` 决定何时申请和放行，不涉及具体系统，时钟由外部传入，便于测试。有代理在工作、有远程页面，或有会话在等额度重置时保持。会话列表或远程页面变化时更新一次，另外每 15 秒更新一次，因为会话进程退出和保持时间到期都没有通知。
 
-全部停下后继续保持 10 分钟（`LINGER_MS`）。Windows 11 和 macOS 放行后不会重新计算无人操作的时间，如果这时已经超过系统的睡眠设置，电脑会立即睡眠。
+都没有后继续保持 10 分钟（`LINGER_MS`）。Windows 11 和 macOS 放行后不会重新计算无人操作的时间，如果这时已经超过系统的睡眠设置，电脑会立即睡眠。
 
 插件停用和 Roam 关闭时立即放行。重新加载插件时，Chord 先关闭旧实例，再启动新实例，所以旧实例推迟 30 秒放行（`HANDOVER_MS`），等新实例重新申请，避免电脑在空档中睡眠。
 
@@ -49,8 +58,11 @@
 `power.ts` 为每个系统启动一个子进程，由它持有防睡眠请求。结束子进程就是放行。子进程自行退出时报告错误，1 分钟后重新申请。
 
 - **Windows**：用 PowerShell 调用 `PowerCreateRequest` 和 `PowerSetRequest`，同时申请 `PowerRequestSystemRequired`（用于 S3 睡眠）和 `PowerRequestExecutionRequired`（用于现代待机）。Node.js 的 `node:ffi` 仍是实验功能，因此没有在 Roam 进程内直接调用。启动时要去掉环境变量 `PSModulePath`，否则从 PowerShell 7 启动 Roam 时，Windows PowerShell 5.1 会加载错误的模块。Roam 异常退出时标准输入关闭，脚本随之结束。
-- **macOS**：运行 `caffeinate -i -w <Roam 进程号>`，Roam 异常退出时随之结束。
-- **其他系统**：`acquirers` 中没有对应的方法，插件不注册任何内容，也不等待额度重置。
+- **macOS**：运行 `caffeinate -i -s -w <Roam 进程号>`，Roam 异常退出时随之结束。
+  - `-i` 申请 `PreventUserIdleSystemSleep`，阻止闲置睡眠，但在短暂唤醒（Dark Wake）期间无效，见 macOS SDK 的 `IOPMLib.h`。
+  - `-s` 申请 `PreventSystemSleep`，在短暂唤醒期间也有效，因此页面在这时连上后，电脑不会马上再次睡眠。它只在接通电源时起作用，合上盖子或手动睡眠时也会让电脑继续运行，只关闭屏幕。用电池时 `pmset -g assertions` 仍会列出它，但它不起作用。
+  - `IOPMLib.h` 把 `PreventSystemSleep` 标为已废弃，但 `caffeinate` 的手册仍列出 `-s`，苹果公开的源码中 powerd（`PMAssertions.c`）和内核（`IOPMrootDomain.cpp`）也仍按上述方式处理。macOS 大版本更新后需重新核对。头文件推荐的 `NetworkClientActive` 在接通电源时效果相同，但 `caffeinate` 不能申请它。
+- **其他系统**：`acquirers` 中没有对应的方法，插件只提供 `RemotePage`，不等待额度重置。
 
 两种系统都不请求保持屏幕常亮。
 
@@ -60,7 +72,8 @@
 
 - `keeper.test.ts`、`waits.test.ts`：用测试时钟检查保持、放行、等待、唤醒和重试。
 - `quota.test.ts`：检查各种报错格式。
-- `power.test.ts`：在 Windows 和 macOS 上真实申请一次，再向系统查询结果。Windows 查询的是所有程序的总状态，其他程序正在阻止睡眠时跳过这项测试，包括本机的 Roam 已安装本插件并且有会话在运行时。
+- `power.test.ts`：在 Windows 和 macOS 上真实申请一次，再向系统查询结果。Windows 查询的是所有程序的总状态，其他程序正在阻止睡眠时跳过这项测试，包括本机的 Roam 已安装本插件，并且有会话在运行或有远程页面时。
+- `web.test.ts`：在真实浏览器中检查页面何时持有 `RemotePage`。只在环境变量 `PI_ROAM_BROWSER_TESTS` 为 `1` 时运行，需要 Chrome 或 Chromium。页面代码与系统无关，CI 只在 Linux 上运行这项测试。测试只能从本机地址打开页面，所以去掉了 `web.ts` 对地址的判断，修改这个判断后要在其他设备上实际打开一次。
 - `session.test.ts`：在临时 Pi Roam 实例中运行真实会话，由 `provider.ts` 在本机模拟供应商。`power.ts` 换成只计数的版本，因此在 Linux 上也能运行。等待额度重置的测试把几个间隔改短，约需 30 秒。
 
 在 Windows 上，测试和检查通过 `test/links.mjs` 用目录联接代替符号链接，不需要创建符号链接的权限。

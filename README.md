@@ -1,10 +1,11 @@
 # 防睡眠
 
-有会话在运行时阻止电脑自动睡眠的 [Pi Roam](https://www.npmjs.com/package/@earendil-works/pi-roam) 插件，支持 Windows 和 macOS。插件名为 `posvdm.keep-awake`。
+有会话在运行，或在其他设备上查看页面时，阻止电脑自动睡眠的 [Pi Roam](https://www.npmjs.com/package/@earendil-works/pi-roam) 插件，支持 Windows 和 macOS。插件名为 `posvdm.keep-awake`。
 
 - 任意会话的主代理或子代理在工作时，电脑不会因为无人操作而睡眠，屏幕仍按系统设置关闭和锁定。
+- 在手机、平板等其他设备上通过 Radius 或其他远程地址打开 Pi Roam 时，只要页面显示在屏幕上，电脑同样不会睡眠，即使没有会话在运行。
 - 会话因模型额度用完而停下，并且报错写明了重置时间时，插件继续阻止睡眠，等额度重置后[让会话接着运行](#额度用完后自动继续)。
-- 全部停下 10 分钟后，插件不再阻止睡眠。如果这时无人操作的时间已经超过系统的睡眠设置，电脑会立即睡眠。
+- 会话全部停下，远程页面也都关闭、切到后台或断开 10 分钟后，插件不再阻止睡眠。如果这时无人操作的时间已经超过系统的睡眠设置，电脑会立即睡眠。
 
 ## 安装
 
@@ -41,7 +42,7 @@ try {
   dest="$HOME/.config/pi/plugins/pi-roam-keep-awake"
   archive=$(mktemp)
   trap 'rm -f "$archive"' EXIT
-  curl -fsSL https://registry.npmjs.org/pi-roam-keep-awake/-/pi-roam-keep-awake-0.1.0.tgz -o "$archive"
+  curl -fsSL https://registry.npmjs.org/pi-roam-keep-awake/-/pi-roam-keep-awake-0.2.0.tgz -o "$archive"
   mkdir -p "$HOME/.config/pi/plugins"
   mkdir "$dest"
   tar -xzf "$archive" -C "$dest" --strip-components=1
@@ -64,8 +65,11 @@ try {
 
 ## 限制
 
-- 合上盖子、按电源键和手动睡眠不受影响，电脑睡眠后运行中的任务可能中断。
-- 插件只看代理是否在工作。会话在等待定时提醒，或代理已经停下、只有终端命令在运行时，电脑仍会自动睡眠。
+- 在 Windows 和使用电池的 Mac 上，合上盖子、按电源键和手动睡眠不受影响，电脑睡眠后运行中的任务可能中断。Mac 接通电源时，这些操作通常只关闭屏幕，等到插件不再阻止睡眠时电脑才睡眠。
+- 插件不能唤醒已经睡眠的电脑，这时其他设备通常打不开页面。Mac 睡眠后会不时短暂唤醒，每次通常不到 1 分钟。如果页面在这期间连上，并且 Mac 接着电源，插件会让它保持唤醒。
+- 设备上一直显示着远程页面时，电脑一直不会自动睡眠。受邀加入的人打开的页面也算。
+- 用 `localhost` 或 `127.0.0.1` 打开的页面都算在本机打开，不会阻止睡眠，包括在其他设备上通过 SSH 端口转发打开的页面。
+- 会话在等待定时提醒，或代理已经停下、只有终端命令在运行时，电脑仍会自动睡眠。
 - 会话等待批准时，只要页面开着就算在工作。
 - 只对运行 Roam 服务的电脑起作用，不影响通过 SSH 等方式连接的其他电脑。
 - 使用现代待机（S0）的 Windows 笔记本用电池时，系统会在到达睡眠时间约 5 分钟后忽略防睡眠请求，运行长任务时请接通电源。
@@ -74,10 +78,10 @@ try {
 
 ### 确认生效
 
-在会话运行时查看系统的防睡眠请求：
+在会话运行或远程页面显示时，查看系统的防睡眠请求：
 
-- Windows：在管理员终端中运行 `powercfg /requests`，`SYSTEM` 下应有 `Pi Roam session running`。
-- macOS：运行 `pmset -g assertions`，应有 `caffeinate` 的 `PreventUserIdleSystemSleep`。
+- Windows：在管理员终端中运行 `powercfg /requests`，`SYSTEM` 下应有 `Pi Roam in use`。
+- macOS：运行 `pmset -g assertions`，应有 `caffeinate` 的 `PreventUserIdleSystemSleep` 和 `PreventSystemSleep`。
 
 ## 开发
 

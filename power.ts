@@ -55,7 +55,7 @@ public static extern bool PowerSetRequest(IntPtr request, int type);
 '@
 $context = New-Object KeepAwake.Power+ReasonContext
 $context.Flags = 1
-$context.Reason = 'Pi Roam session running'
+$context.Reason = 'Pi Roam in use'
 $request = [KeepAwake.Power]::PowerCreateRequest([ref]$context)
 foreach ($type in 1, 3) {
   if (-not [KeepAwake.Power]::PowerSetRequest($request, $type)) {
@@ -68,6 +68,7 @@ foreach ($type in 1, 3) {
 /** 各系统阻止睡眠的方法，不支持的系统没有。屏幕照常关闭。 */
 export const acquirers: Partial<Record<NodeJS.Platform, Acquire>> = {
 	win32: holdWith(...powershell(windowsScript)),
+	// macOS 睡眠后会不时短暂唤醒（Dark Wake），-i 在这期间无效，-s 有效，但只在接通电源时起作用。
 	// -w：Roam 异常退出时 caffeinate 随之结束。
-	darwin: holdWith("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)]),
+	darwin: holdWith("/usr/bin/caffeinate", ["-i", "-s", "-w", String(process.pid)]),
 };
