@@ -33,7 +33,8 @@ const held = () => counts.at(-1);
 async function startRoam(test: TestContext, answer: (api: Api) => Refusal | Promise<Refusal>, edits: Edits = {}) {
 	const providers = await fakeProvider(test, answer);
 	const dataDir = await dataDirectory(test, { "power.ts": () => powerStandIn, ...edits }, providers);
-	const t = await testServer({ dataDir, leaveOut: ["ssh"] }, context);
+	// 测试实例默认只等 300 毫秒。CI 上新进程可能在接到第一条消息前就空闲退出。
+	const t = await testServer({ dataDir, leaveOut: ["ssh"], idleMs: 3000 }, context);
 	const by = await owner(t, context);
 	const author = { kind: "person", person: by.person, name: by.name } as const;
 	const asServer = <T>(call: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>) => t.host.root(call, context);
