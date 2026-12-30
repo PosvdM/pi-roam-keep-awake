@@ -1,6 +1,6 @@
 {
 	"name": "pi-roam-keep-awake",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "有会话在运行，或在其他设备上查看页面时，阻止电脑自动睡眠。额度用完的会话等重置后自动继续。支持 Windows 和 macOS。",
 	"keywords": [
 		"pi-roam",
