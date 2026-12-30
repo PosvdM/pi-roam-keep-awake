@@ -11,15 +11,15 @@ const AT_ONCE = 4;
 
 type Actions = {
 	readonly connected: (session: SessionId) => boolean;
-	readonly start: (session: SessionId, context: Context) => Promise<void>;
+	readonly start: (session: SessionId, context: Context) => Promise<"confirm" | "skip">;
 	readonly report: (session: SessionId, error: unknown) => void;
 };
 
 type Recovery = {
 	attempts: number;
 	lastAttempt: number;
-	/** 只在等待恢复时有值。进程已连接或重试用尽时仍保留次数，防止刚恢复就崩溃。 */
-	next?: number;
+	/** 任务恢复或重试用尽后清掉下一步，保留次数以识别反复崩溃。 */
+	next?: { at: number; kind: "start" | "confirm" };
 	cancel?: () => void;
 };
 
@@ -52,7 +52,11 @@ export class Recoveries {
 				this.#actions.report(id, new Error("会话进程恢复后反复退出"));
 				continue;
 			}
-			this.#recoveries.set(id, { attempts, lastAttempt: last?.lastAttempt ?? 0, next: now + GRACE_MS });
+			this.#recoveries.set(id, {
+				attempts,
+				lastAttempt: last?.lastAttempt ?? 0,
+				next: { at: now + GRACE_MS, kind: "start" },
+			});
 		}
 		this.#running = running;
 	}
@@ -83,9 +87,17 @@ export class Recoveries {
 	}
 
 	async #checkOne(id: SessionId, state: Recovery, context: Context): Promise<void> {
-		if (state.next === undefined || this.#now() < state.next || context.abortSignal?.aborted) return;
+		const next = state.next;
+		if (!next || this.#now() < next.at || context.abortSignal?.aborted) return;
+		// 握手和 SessionStart 都可能早于任务登记。若一直没登记，等到下次重试前再核对连接。
+		// 仍在线时可能已转为等待批准，不再跟踪它后续的空闲退出。
 		if (this.#actions.connected(id)) {
+			state.next = next.kind === "confirm" ? undefined : { at: this.#now() + RETRY_MS, kind: "confirm" };
+			return;
+		}
+		if (state.attempts >= MAX_ATTEMPTS) {
 			state.next = undefined;
+			this.#actions.report(id, new Error("会话进程在登记任务前再次断开"));
 			return;
 		}
 		state.attempts++;
@@ -93,11 +105,12 @@ export class Recoveries {
 		const scope = withCancel(context);
 		state.cancel = scope.cancel;
 		try {
-			await this.#actions.start(id, scope.context);
-			state.next = undefined;
+			const result = await this.#actions.start(id, scope.context);
+			if (scope.context.abortSignal?.aborted) return;
+			state.next = result === "skip" ? undefined : { at: this.#now() + RETRY_MS, kind: "confirm" };
 		} catch (error) {
 			if (scope.context.abortSignal?.aborted) return;
-			if (state.attempts < MAX_ATTEMPTS) state.next = this.#now() + RETRY_MS;
+			if (state.attempts < MAX_ATTEMPTS) state.next = { at: this.#now() + RETRY_MS, kind: "start" };
 			else {
 				state.next = undefined;
 				this.#actions.report(id, error);

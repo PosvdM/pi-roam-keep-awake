@@ -18,6 +18,7 @@ function setup(start: (id: SessionId) => Promise<void> = async () => {}) {
 			start: async (id) => {
 				attempts.push(id);
 				await start(id);
+				return "confirm";
 			},
 			report: (id) => errors.push(id),
 		},
@@ -58,13 +59,59 @@ it("只恢复仍在工作且没有自行重连的进程", async () => {
 	connected.add(other);
 	await after(1);
 	assert.deepEqual(attempts, [session]);
+	assert.equal(recoveries.pending, true);
+	observe([session, other]);
 	assert.equal(recoveries.pending, false);
-	observe([other]);
 	connected.clear();
 	observe([]);
 	recoveries.retain(new Set());
 	await after(GRACE_MS);
 	assert.deepEqual(attempts, [session]);
+});
+
+it("每次启动都在登记任务前崩溃，用尽次数后报告并放行", async () => {
+	const { recoveries, errors, attempts, crash, after } = setup();
+	crash();
+	await after(GRACE_MS);
+	for (let n = 1; n <= MAX_ATTEMPTS; n++) {
+		await after(RETRY_MS - 1);
+		assert.equal(attempts.length, n);
+		assert.equal(recoveries.pending, true);
+		await after(1);
+	}
+	await after(RETRY_MS);
+	assert.equal(attempts.length, MAX_ATTEMPTS);
+	assert.deepEqual(errors, [session]);
+	assert.equal(recoveries.pending, false);
+});
+
+it("自行重连后在登记任务前断开也会恢复，持续在线但没有任务时结束确认", async () => {
+	const { recoveries, connected, attempts, errors, crash, after } = setup();
+	crash();
+	connected.add(session);
+	await after(GRACE_MS);
+	assert.deepEqual(attempts, []);
+	assert.equal(recoveries.pending, true);
+	connected.clear();
+	await after(RETRY_MS);
+	assert.deepEqual(attempts, [session]);
+	connected.add(session);
+	await after(RETRY_MS);
+	assert.equal(recoveries.pending, false);
+	connected.clear();
+	await after(RETRY_MS);
+	assert.deepEqual(attempts, [session]);
+	assert.deepEqual(errors, []);
+});
+
+it("确认期间运行器主动关闭进程，不再启动", async () => {
+	const { recoveries, attempts, crash, after } = setup();
+	crash();
+	await after(GRACE_MS);
+	recoveries.observe(new Set(), both, (id) => id === session);
+	await after(RETRY_MS);
+	assert.deepEqual(attempts, [session]);
+	assert.equal(recoveries.pending, false);
 });
 
 it("启动失败后定时重试，用尽次数后报告并放行", async () => {
@@ -96,6 +143,47 @@ it("进程启动后反复崩溃也受次数限制，稳定工作后重新计数"
 	observe([]);
 	await after(GRACE_MS);
 	assert.equal(attempts.length, MAX_ATTEMPTS + 1);
+});
+
+it("同时最多启动四个会话，归档跳过的会话不等确认", async () => {
+	const busy = new Set(Array.from({ length: 6 }, (_, i) => String(i) as SessionId));
+	const gate = Promise.withResolvers<void>();
+	let now = 0;
+	let calls = 0;
+	const recoveries = new Recoveries(
+		{
+			connected: () => false,
+			start: async () => {
+				calls++;
+				await gate.promise;
+				return "skip";
+			},
+			report: () => assert.fail("不应报错"),
+		},
+		() => now,
+	);
+	recoveries.observe(busy, busy, () => false);
+	recoveries.observe(new Set(), busy, () => false);
+	now += GRACE_MS;
+	const check = recoveries.check(context);
+	assert.equal(calls, 4);
+	gate.resolve();
+	await check;
+	assert.equal(calls, busy.size);
+	assert.equal(recoveries.pending, false);
+});
+
+it("启动请求返回前已登记任务，不再等待确认", async () => {
+	const attempt = Promise.withResolvers<void>();
+	const { recoveries, attempts, crash, observe, after } = setup(() => attempt.promise);
+	crash();
+	const check = after(GRACE_MS);
+	observe([session]);
+	attempt.resolve();
+	await check;
+	assert.equal(recoveries.pending, false);
+	await after(RETRY_MS);
+	assert.deepEqual(attempts, [session]);
 });
 
 it("启动中会话已停止，迟到的失败不再触发重试", async () => {

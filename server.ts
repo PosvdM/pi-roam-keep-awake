@@ -26,7 +26,7 @@ import { GRACE_MS, Recoveries } from "./recovery.ts";
 import { RemotePage } from "./remote-page.ts";
 import { ActiveSessions, busySessions, failedSessions } from "./running.ts";
 import { QuotaWaits } from "./waits.ts";
-import { RunningTask } from "./work.ts";
+import { WorkerSignal } from "./work.ts";
 
 /** 定时检查会话进程是否还连接着、保持时间是否到期和额度是否重置。 */
 const CHECK_MS = 15_000;
@@ -42,7 +42,7 @@ export default defineFacet((host) => {
 	host.serve(RemotePage, () => ({}), {
 		admit: (_params, principal) => constant(principal.kind === "person" ? allow({}) : deny("只供页面使用")),
 	});
-	host.serve(RunningTask, () => ({}), {
+	host.serve(WorkerSignal, () => ({}), {
 		admit: (_params, principal) => constant(principal.kind === "worker" ? allow({}) : deny("只供会话进程使用")),
 	});
 	const acquire = acquirers[process.platform];
@@ -83,9 +83,10 @@ export default defineFacet((host) => {
 				asServer(async (ctx) => {
 					const things = await ctx.get(Things, {});
 					const [row] = await things.archivedOf({ workspaces: [session] }, ctx);
-					if (!row || row.archived || !busy.has(session) || connected(session)) return;
+					if (!row || row.archived || !busy.has(session)) return "skip" as const;
 					// 与 Roam 启动时一样，只请求会话进程，不发送消息或重放工具调用。
-					await ctx.get(SessionStart, { session });
+					if (!connected(session)) await ctx.get(SessionStart, { session });
+					return "confirm" as const;
 				}, context),
 			report: (id, error) => reportError(`防睡眠：无法恢复会话 ${id}，请打开会话检查`, error),
 		});
@@ -103,9 +104,11 @@ export default defineFacet((host) => {
 				update();
 			}
 		});
-		self.on(host.references(RunningTask), async ({ value }) => {
+		self.on(host.references(WorkerSignal), async ({ value }) => {
 			const running = new Set<SessionId>();
-			for (const { principal } of value) if (principal?.kind === "worker") running.add(principal.session);
+			for (const { params, principal } of value) {
+				if (params.kind === "task" && principal?.kind === "worker") running.add(principal.session);
+			}
 			// 运行器主动关闭进程时，连接也会断开。退出完成后它就会从运行器列表中消失。
 			const states = runners.value?.state();
 			// 连接关闭时，Roam 在处理完引用的撤销后才清除 currentWorker。
