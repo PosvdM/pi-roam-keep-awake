@@ -3,6 +3,7 @@
 有会话在运行，或在其他设备上查看页面时，阻止电脑自动睡眠的 [Pi Roam](https://www.npmjs.com/package/@earendil-works/pi-roam) 插件，支持 Windows 和 macOS。插件名为 `posvdm.keep-awake`。
 
 - 任意会话的主代理或子代理在工作时，电脑不会因为无人操作而睡眠，屏幕仍按系统设置关闭和锁定。
+- 工作中的会话进程意外断开时，插件会[尝试恢复进程](#会话进程意外断开)，即使没有人打开这个会话。
 - 在手机、平板等其他设备上通过 Radius 或其他远程地址打开 Pi Roam 时，只要页面显示在屏幕上，电脑同样不会睡眠，即使没有会话在运行。
 - 会话因模型额度用完而停下，并且报错写明了重置时间时，插件继续阻止睡眠，等额度重置后[让会话接着运行](#额度用完后自动继续)。
 - 会话全部停下，远程页面也都关闭、切到后台或断开 10 分钟后，插件不再阻止睡眠。如果这时无人操作的时间已经超过系统的睡眠设置，电脑会立即睡眠。
@@ -42,7 +43,7 @@ try {
   dest="$HOME/.config/pi/plugins/pi-roam-keep-awake"
   archive=$(mktemp)
   trap 'rm -f "$archive"' EXIT
-  curl -fsSL https://registry.npmjs.org/pi-roam-keep-awake/-/pi-roam-keep-awake-0.2.0.tgz -o "$archive"
+  curl -fsSL https://registry.npmjs.org/pi-roam-keep-awake/-/pi-roam-keep-awake-0.3.0.tgz -o "$archive"
   mkdir -p "$HOME/.config/pi/plugins"
   mkdir "$dest"
   tar -xzf "$archive" -C "$dest" --strip-components=1
@@ -52,6 +53,14 @@ try {
 手动安装后，如果 Roam 已在运行，执行 `pi-roam apply` 加载插件。否则下次启动时自动加载。插件没有设置项，不需要时可在插件页停用。
 
 手动更新后，插件页可能显示“需要安装”，因为 `package.json` 有变化。插件没有需要安装的依赖，可以正常使用，重启 Roam 后提示消失。
+
+## 会话进程意外断开
+
+插件在等待恢复期间继续阻止睡眠。如果 Pi Roam 没有自行恢复，插件会请求启动原会话的进程，最多连续尝试 3 次。仍未恢复时，插件在服务端日志中提示检查会话，并按平时的规则放行。可以打开会话查看最后一步的结果。
+
+插件不会为此发送消息或重新提交命令。Pi Roam 根据保存的进度继续任务，可能重新请求模型并消耗额度。中断的工具调用仍可能报错；重试前请先核对它是否已经生效。
+
+只有插件观察到任务运行期间的意外断开才会尝试恢复。主动停止、归档、等待批准时正常退出的会话，以及插件启动前就已断开的会话，都不会因此重启。
 
 ## 额度用完后自动继续
 

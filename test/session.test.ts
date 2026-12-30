@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile } from "node:fs/promises";
+import { appendFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -14,13 +14,14 @@ import {
 	uuidv7,
 } from "@earendil-works/pi-roam/v1";
 import { type ModelId, SessionModels } from "@earendil-works/pi-roam/v1/providers";
-import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
+import { makeWorkspace, ServerRuntime, Things } from "@earendil-works/pi-roam/v1/server";
 import { type ControlAnswer, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { owner, testServer, within } from "@earendil-works/pi-roam/v1/testing";
 import { resume } from "../conversation.ts";
 import { RemotePage } from "../remote-page.ts";
 import { busySessions, failedSessions } from "../running.ts";
-import { dataDirectory, type Edits, powerStandIn, swap, until } from "./fixture.ts";
+import { WorkerSignal } from "../work.ts";
+import { dataDirectory, type Edits, powerStandIn, swap, temporary, until } from "./fixture.ts";
 import { type Api, fakeProvider, type Refusal } from "./provider.ts";
 
 /** 持有的请求数，每次变化时追加。 */
@@ -32,7 +33,8 @@ const held = () => counts.at(-1);
 async function startRoam(test: TestContext, answer: (api: Api) => Refusal | Promise<Refusal>, edits: Edits = {}) {
 	const providers = await fakeProvider(test, answer);
 	const dataDir = await dataDirectory(test, { "power.ts": () => powerStandIn, ...edits }, providers);
-	const t = await testServer({ dataDir, leaveOut: ["ssh"] }, context);
+	// 测试实例默认只等 300 毫秒。CI 上新进程可能在接到第一条消息前就空闲退出。
+	const t = await testServer({ dataDir, leaveOut: ["ssh"], idleMs: 3000 }, context);
 	const by = await owner(t, context);
 	const author = { kind: "person", person: by.person, name: by.name } as const;
 	const asServer = <T>(call: (ctx: Ctx<PiRoamPrincipal>) => Promise<T>) => t.host.root(call, context);
@@ -55,6 +57,8 @@ async function startRoam(test: TestContext, answer: (api: Api) => Refusal | Prom
 			return sessionOf(workspace);
 		});
 		return {
+			session,
+			stop: () => asServer(async (ctx) => (await ctx.get(SessionControl, { session })).stop({}, ctx)),
 			send: (text: string) =>
 				asServer(async (ctx) => {
 					const control = await ctx.get(SessionControl, { session });
@@ -116,6 +120,160 @@ it("会话工作时申请，答完后继续保持，服务关闭时放行", asyn
 		await t.close(context);
 	}
 	assert.equal(held(), 0, "服务关闭时放行");
+});
+
+/** 在临时实例里挂起前几次模型请求，让测试决定如何中断它们。后续请求正常回答。 */
+async function startRequest(test: TestContext, blocked = 1, edits: Edits = {}) {
+	let calls = 0;
+	const first = Promise.withResolvers<undefined>();
+	const { t, newSession } = await startRoam(test, () => (++calls <= blocked ? first.promise : undefined), {
+		"server.ts": swap("CHECK_MS = 15_000", "CHECK_MS = 300"),
+		"keeper.ts": swap("LINGER_MS = 10 * 60_000", "LINGER_MS = 3000"),
+		...edits,
+	});
+	const close = async () => {
+		first.resolve(undefined);
+		await t.close(context);
+	};
+	try {
+		const chat = await newSession("claude");
+		await chat.send("开始");
+		await until(
+			"会话登记任务并发出模型请求",
+			() =>
+				calls === 1 &&
+				held() === 1 &&
+				t.host.references(WorkerSignal).value.some(({ params }) => params.kind === "task"),
+		);
+		const crash = async () => {
+			const worker = (await t.workers(context))[chat.session];
+			assert.ok(worker?.status === "running");
+			process.kill(worker.pid, "SIGKILL");
+		};
+		const shutdown = async () => {
+			const runtime = await t.host.registry(ServerRuntime, context);
+			const runner = await runtime.value.runner(context);
+			assert.ok(runner);
+			await runner.stop(chat.session);
+		};
+		return { ...chat, t, calls: () => calls, crash, shutdown, close };
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+it("无人查看的会话在模型请求中崩溃时，自动恢复原任务，答完后放行", async (test) => {
+	const { crash, calls, answer, close } = await startRequest(test);
+	try {
+		const start = counts.length;
+		await crash();
+		// 不能用 answer 轮询。读对话本身就会启动进程，掩盖插件没有恢复它的问题。
+		await until("没有页面或其他调用时，模型请求再次发出", () => calls() >= 2);
+		assert.deepEqual(counts.slice(start), [], "恢复期间没有放行");
+		await until("会话答完", async () => done(await answer()));
+		assert.deepEqual(
+			(await answer()).answers.map(({ author }) => author?.kind),
+			["person"],
+		);
+		await until("答完后放行", () => held() === 0);
+		assert.equal(calls(), 2);
+	} finally {
+		await close();
+	}
+});
+
+/** 让第二个进程响应 SessionStart 但不登记任务，在这段时间里模拟崩溃或主动关停。 */
+async function beforeRegistration(test: TestContext) {
+	const flag = join(await temporary(test), "delay");
+	const delay = swap("held ??=", "if (delayed) return; held ??=");
+	const request = await startRequest(test, 2, {
+		"worker.ts": (text) =>
+			`import { existsSync } from "node:fs";\nconst delayed = existsSync(${JSON.stringify(flag)});\n${delay(text)}`,
+		"recovery.ts": swap("RETRY_MS = 15_000", "RETRY_MS = 4000"),
+	});
+	try {
+		const start = counts.length;
+		await writeFile(flag, "");
+		await request.crash();
+		await until("重新连接并请求模型", () => request.calls() === 2);
+		const signals = request.t.host.references(WorkerSignal).value;
+		assert.deepEqual(
+			signals.map(({ params }) => params.kind),
+			["worker"],
+		);
+		await rm(flag);
+		return { ...request, start };
+	} catch (error) {
+		await request.close();
+		throw error;
+	}
+}
+
+it("进程已启动但还没登记任务就再次崩溃，仍会恢复", async (test) => {
+	const { crash, calls, start, close } = await beforeRegistration(test);
+	try {
+		await crash();
+		await until("再次恢复", () => calls() === 3);
+		assert.deepEqual(counts.slice(start), [], "两次恢复之间没有放行");
+		await until("答完后放行", () => held() === 0);
+	} finally {
+		await close();
+	}
+});
+
+it("运行器在任务登记前主动关闭新进程，不再恢复", async (test) => {
+	const { shutdown, calls, close } = await beforeRegistration(test);
+	try {
+		await shutdown();
+		await until("主动关闭后放行", () => held() === 0);
+		assert.equal(calls(), 2);
+	} finally {
+		await close();
+	}
+});
+
+it("主动停止任务后不再请求模型，空闲进程按时退出", async (test) => {
+	const { session, stop, calls, t, close } = await startRequest(test);
+	try {
+		assert.deepEqual(await stop(), { stopped: true });
+		await until("会话进程正常退出", async () => !(await t.workers(context))[session]);
+		await until("停止后放行", () => held() === 0);
+		assert.equal(calls(), 1);
+		assert.deepEqual(t.errors, []);
+	} finally {
+		await close();
+	}
+});
+
+it("运行器主动关闭进程时不重启", async (test) => {
+	const { session, calls, t, shutdown, close } = await startRequest(test);
+	try {
+		await shutdown();
+		await until("关闭后放行", () => held() === 0);
+		assert.equal(calls(), 1);
+		assert.equal((await t.workers(context))[session], undefined);
+	} finally {
+		await close();
+	}
+});
+
+it("运行中热更新插件，进程意外退出时仍能恢复", async (test) => {
+	const { crash, calls, t, close } = await startRequest(test);
+	try {
+		const dir = join(t.userRoot, "pi-roam-keep-awake");
+		await appendFile(join(dir, "worker.ts"), "globalThis.keepAwakeEdited = true;\n");
+		await untilValue(t.plugins, ({ dirty }) => dirty.length > 0, within("发现插件有改动", context));
+		await t.apply(context);
+		await until("热更新后有任务标记", () =>
+			t.host.references(WorkerSignal).value.some(({ params }) => params.kind === "task"),
+		);
+		assert.equal(calls(), 1);
+		await crash();
+		await until("会话恢复", () => calls() === 2);
+	} finally {
+		await close();
+	}
 });
 
 it("重新加载插件时，新实例申请后旧实例才放行", async (test) => {
